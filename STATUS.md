@@ -1,11 +1,22 @@
 # STATUS · 对位（AI 智能筛选 JD）
 
-- **版本**：0.2.5
-- **状态**：已上线（2026-11-19 08:56 CST；应用 `1fc3da7`；搜索提速）
+- **版本**：0.2.6
+- **状态**：已上线（2026-12-07 08:27 CST；应用 `44b5ed8`；冷启动提速）
 - **线上**：https://duiwei.zxlumen.cn
 - **定位**：岗位搜索 + 简历匹配器。规则分永远可用，AI 只做加分项。
 - **仓库**：https://github.com/zxLumen/jd-screener（public）
-- **镜像**：`ghcr.io/zxlumen/jd-screener:latest`（public，匿名 pull）；v0.2.5 digest `sha256:b8956c58…`；回滚 tag `rollback-search-pre`（= 0.2.4 `sha256:4d21c46e…`），旧版 `rollback-v023`（0.2.3）/ `rollback-v022-pre`（0.2.2）
+- **镜像**：`ghcr.io/zxlumen/jd-screener:latest`（public，匿名 pull）；v0.2.6 digest `sha256:f70410a0…`；回滚 tag `rollback-coldstart-pre`（= 0.2.5 代码 `1fc3da7` / 文档 `daf8041`）
+
+## 0.2.6 冷启动提速（2026-12-07 08:27 CST）
+
+- **改法**：全源并发不变；单源硬上限 2.5s→**800ms**（jobui 同步 800ms）；超时不再空等——请求继续跑完写缓存，有旧列表缓存（30 分钟）就先用旧结果兜底；V2EX/电鸭/脉脉的列表与关键词无关，改为共享 feed 缓存并在启动时后台预热 38 个 feed；详情正文改为**后台补齐**（首屏先回列表摘要，补完重排并回填 5 分钟结果缓存），打分/匹配逻辑未改。
+- **单源 10 次（改前，香港出口直连）**：liepin p50 1076 / p95 1735ms；maimai 1035 / 2488ms；eleduck 527 / 1272ms；v2ex 50 / 448ms；linkedin 0 / 788ms（首访 788ms，随后 429 冷却，冷却期 0ms）；boss 1 / 5ms（无 cookie，直接 no-cookie）。
+- **改前整体（10 个不同关键词冷查）**：p50 **1700ms / p95 2392ms**，热查 p50 7ms，返回结果平均 **3.8 源**。
+- **改后整体（线上 10 个不同关键词冷查）**：p50 **815ms / p95 928ms**；热查 10 次 p50 **97ms / p95 102ms**（服务端 meta 0ms，含 Caddy 往返）；`meta.sources` 有结果的源平均 **4.6**，进入前 12 条结果的源平均 **3.5**。
+- **线上冒烟**：`/api/health` 200 / `v0.2.6` / AI on；首页 200；容器 **healthy / restarts=0 / 35.81MiB / 96MiB**；启动预热 38 个 feed 完成。
+- **测试**：`node --test test/*.test.js` → **62 pass / 0 fail**。
+- **回滚**：`git revert 44b5ed8` → push → CI 重建 `latest` → `docker compose up -d duiwei`；上一版代码 `1fc3da7`（tag `rollback-coldstart-pre`）。
+- **注意**：BOSS 仍未配置 cookie（`no-cookie`），LinkedIn 仍会 429 冷却，大陆出口隧道仍 `offline`；这三项直接限制“结果里 ≥4 个来源”的稳定性，开隧道/配 BOSS 后需复测。
 
 ## 0.2.5 搜索提速（2026-11-19 08:56 CST）
 
