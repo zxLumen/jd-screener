@@ -11,7 +11,7 @@ import { parseJD, parseProfile } from './lib/parse.js'
 import { scoreOne } from './lib/score.js'
 import { skillName } from './lib/skills.js'
 import * as llm from './lib/llm.js'
-import { collect, hydrate, publicSources, unavailableSources, fetchJdFromUrl, bossCheck, SOURCES, defaultSourceIds } from './lib/sources.js'
+import { collect, hydrate, publicSources, unavailableSources, fetchJdFromUrl, bossCheck, SOURCES, defaultSourceIds, warmFeeds } from './lib/sources.js'
 import { extractResume, guessTitle, guessSalary, ResumeError, MAX_RESUME_BYTES } from './lib/resume.js'
 import { FetchError } from './lib/http.js'
 import { initAuth, allAuthStatus, saveAuth, clearAuth } from './lib/auth.js'
@@ -22,7 +22,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const WEB_DIR = path.join(__dirname, 'web')
 const DATA_DIR = path.join(__dirname, 'data')
 const STATS_FILE = path.join(DATA_DIR, 'stats.json')
-const VERSION = '0.2.5'
+const VERSION = '0.2.6'
 const PORT = Number(process.env.PORT) || 8790
 const MAX_JDS = 8
 const MAX_JD_CHARS = 20000
@@ -39,7 +39,6 @@ const MAX_SEARCH_CANDIDATES = 24
 const MAX_RESULT_CHARS = 6000
 const SEARCH_BUDGET_MS = Number(process.env.JD_SEARCH_BUDGET_MS) || 3000
 const SEARCH_RESERVE_MS = Number(process.env.JD_SEARCH_RESERVE_MS) || 650
-const SEARCH_DETAIL_MIN_MS = Number(process.env.JD_SEARCH_DETAIL_MIN_MS) || 1000
 const SEARCH_CACHE_TTL = Number(process.env.JD_SEARCH_CACHE_TTL_MS) || 5 * 60 * 1000
 const SEARCH_CACHE_MAX = Number(process.env.JD_SEARCH_CACHE_MAX) || 200
 const searchCache = new SearchCache({ max: SEARCH_CACHE_MAX, ttl: SEARCH_CACHE_TTL })
@@ -445,6 +444,162 @@ function pickCandidates(scored, limit) {
   return out
 }
 
+/**
+ * 把一组列表条目变成搜索响应：过滤/去重/排序/按来源配额。
+ * 冷查先用列表摘要跑一次快速出结果；详情回来后用同一函数重排并回填缓存。
+ */
+function rankSearch(input, itemList, precomputed) {
+  const seen = new Set()
+  const candidates = []
+  for (const item of itemList) {
+    if (!item?.text || item.text.length < 30) continue
+    if (!['liepin', 'linkedin', 'boss', 'maimai'].includes(item.source) && !matchesQuery(item.text, input.query)) continue
+    const r = makeResult(input.profile, item, candidates.length)
+    if (input.city === '远程') {
+      if (r.city !== '远程' && !/远程|remote/i.test(item.text)) continue
+    } else if (input.city && r.city && r.city !== '远程') {
+      const a = r.city.replace(/-.*$/, '')
+      if (!a.includes(input.city) && !input.city.includes(a)) continue
+    }
+    const key = `${normKey(r.title)}|${normKey(r.company || item.source)}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    candidates.push({ item, r })
+  }
+  candidates.sort((a, b) => b.r.score - a.r.score || String(a.r.title).localeCompare(String(b.r.title)))
+
+  const picked = []
+  const groups = new Map()
+  for (const c of candidates) {
+    if (!groups.has(c.item.source)) groups.set(c.item.source, [])
+    groups.get(c.item.source).push(c.item)
+  }
+  const queue = [...groups.values()]
+  // 先按来源轮转，保证每个源都有机会；再补齐剩下的名额
+  let added = true
+  while (picked.length < MAX_SEARCH_CANDIDATES && added) {
+    added = false
+    for (const g of queue) {
+      if (picked.length >= MAX_SEARCH_CANDIDATES) break
+      const next = g.shift()
+      if (next) {
+        picked.push(next)
+        added = true
+      }
+    }
+  }
+  const leftover = [...groups.values()].flat()
+  if (picked.length < MAX_SEARCH_CANDIDATES) picked.push(...leftover.slice(0, MAX_SEARCH_CANDIDATES - picked.length))
+
+  const pre = precomputed || new Map(candidates.map((c) => [`${c.item.source}|${c.item.id}`, c.r]))
+  const scoredResults = picked
+    .map((item, idx) => {
+      const base = pre.get(`${item.source}|${item.id}`)
+      // 列表/降级条目的正文没变，直接复用前面的打分，避免重复 parse/score
+      if (base && item.detail !== 'ok') return { ...base, sourceDetail: item.detail || 'list' }
+      return makeResult(input.profile, item, idx)
+    })
+    .sort((a, b) => b.score - a.score)
+  // 保留少量多来源名额，避免结果被单一站点刷屏
+  const results = []
+  const chosen = new Set()
+  const bySource = new Map()
+  for (const r of scoredResults) {
+    if (!bySource.has(r.source)) bySource.set(r.source, [])
+    bySource.get(r.source).push(r)
+  }
+  const dominant = [...bySource.entries()].sort((a, b) => b[1].length - a[1].length)[0]?.[0]
+  for (const [src, list] of bySource) {
+    if (src === dominant) continue
+    const quota = src === 'linkedin' ? 2 : 1
+    for (const r of list.slice(0, quota)) {
+      if (results.length >= input.limit) break
+      results.push(r)
+      chosen.add(r.id)
+    }
+  }
+  for (const r of scoredResults) {
+    if (results.length >= input.limit) break
+    if (chosen.has(r.id)) continue
+    results.push(r)
+    chosen.add(r.id)
+  }
+  results.sort((a, b) => b.score - a.score)
+
+  return { results, candidates, picked, scoredResults }
+}
+
+function searchMeta({ input, ranked, detailed = 0, diagnostics, collectMs, hydrateMs, scoreMs, totalMs, collectPartial, hydratePartial, detailMode, detailPending }) {
+  return {
+    query: input.query,
+    city: input.city,
+    elapsedMs: totalMs,
+    candidates: ranked.candidates.length,
+    detailed,
+    returned: ranked.results.length,
+    sources: diagnostics,
+    partial: collectPartial || hydratePartial,
+    sourcePartial: collectPartial,
+    detailPartial: hydratePartial,
+    detailMode,
+    detailPending,
+    budgetMs: SEARCH_BUDGET_MS,
+    networkBudgetMs: SEARCH_BUDGET_MS - SEARCH_RESERVE_MS,
+    timings: { collectMs, hydrateMs, scoreMs, totalMs },
+    ai: llm.configured(),
+  }
+}
+
+const SEARCH_WARM_MAX = 2
+let searchWarmJobs = 0
+const searchWarmKeys = new Set()
+
+/**
+ * 冷查先返回列表摘要（<1s），详情正文在后台补齐后重排并回填缓存。
+ * 同一 searchCache key 只跑一份；最多 2 份并发，避免 96MB 容器被拖爆。
+ */
+function enrichSearchInBackground(input, listItems, picked, diagnostics, started, collectMs, collectPartial) {
+  if (!picked.length) return
+  const key = searchCache.key(input)
+  if (searchWarmKeys.has(key) || searchWarmJobs >= SEARCH_WARM_MAX) return
+  searchWarmKeys.add(key)
+  searchWarmJobs++
+  ;(async () => {
+    const hStart = Date.now()
+    const h = await hydrate(picked, {
+      limit: MAX_SEARCH_CANDIDATES,
+      concurrency: 5,
+      deadline: Date.now() + SEARCH_BUDGET_MS - SEARCH_RESERVE_MS,
+    })
+    const hydrateMs = Date.now() - hStart
+    const byKey = new Map(h.items.map((it) => [`${it.source}|${it.id}`, it]))
+    const enrichedItems = listItems.map((it) => byKey.get(`${it.source}|${it.id}`) || it)
+    const ranked = rankSearch(input, enrichedItems)
+    const totalMs = Date.now() - started
+    const detailed = h.items.filter((it) => it.detail === 'ok').length
+    const meta = searchMeta({
+      input,
+      ranked,
+      detailed,
+      diagnostics,
+      collectMs,
+      hydrateMs,
+      scoreMs: Math.max(0, totalMs - collectMs - hydrateMs),
+      totalMs,
+      collectPartial,
+      hydratePartial: h.partial,
+      detailMode: 'full',
+      detailPending: false,
+    })
+    if (ranked.results.length && process.env.JD_SEARCH_CACHE !== '0') searchCache.set(input, { results: ranked.results, meta })
+  })()
+    .catch((e) => console.error('[search] 后台补详情失败：', e?.message || e))
+    .finally(() => {
+      searchWarmKeys.delete(key)
+      searchWarmJobs--
+    })
+}
+
 function validateSearchInput(body) {
   const profile = validateProfile(body.profile)
   const query = String(body.query || profile.title || '').trim().slice(0, 60)
@@ -695,121 +850,32 @@ async function handleApi(req, res, pathname) {
     const deadline = started + SEARCH_BUDGET_MS - SEARCH_RESERVE_MS
     const { items, diagnostics, partial: collectPartial } = await collect({ ...input, deadline })
     const collectMs = Date.now() - started
-    const seen = new Set()
-    const candidates = []
-    for (const item of items) {
-      if (!item?.text || item.text.length < 30) continue
-      if (!['liepin', 'linkedin', 'boss', 'maimai'].includes(item.source) && !matchesQuery(item.text, input.query)) continue
-      const r = makeResult(input.profile, item, candidates.length)
-      if (input.city === '远程') {
-        if (r.city !== '远程' && !/远程|remote/i.test(item.text)) continue
-      } else if (input.city && r.city && r.city !== '远程') {
-        const a = r.city.replace(/-.*$/, '')
-        if (!a.includes(input.city) && !input.city.includes(a)) continue
-      }
-      const key = `${normKey(r.title)}|${normKey(r.company || item.source)}`
-      if (seen.has(key)) continue
-      seen.add(key)
-      candidates.push({ item, r })
-    }
-    candidates.sort((a, b) => b.r.score - a.r.score || String(a.r.title).localeCompare(String(b.r.title)))
+    const rankStart = Date.now()
+    const ranked = rankSearch(input, items)
+    const scoreMs = Date.now() - rankStart
 
-    const picked = []
-    const groups = new Map()
-    for (const c of candidates) {
-      if (!groups.has(c.item.source)) groups.set(c.item.source, [])
-      groups.get(c.item.source).push(c.item)
-    }
-    const queue = [...groups.values()]
-    // 先按来源轮转，保证每个源都有机会；再补齐剩下的名额
-    let added = true
-    while (picked.length < MAX_SEARCH_CANDIDATES && added) {
-      added = false
-      for (const g of queue) {
-        if (picked.length >= MAX_SEARCH_CANDIDATES) break
-        const next = g.shift()
-        if (next) {
-          picked.push(next)
-          added = true
-        }
-      }
-    }
-    const leftover = [...groups.values()].flat()
-    if (picked.length < MAX_SEARCH_CANDIDATES) picked.push(...leftover.slice(0, MAX_SEARCH_CANDIDATES - picked.length))
-
-    const precomputed = new Map(candidates.map((c) => [`${c.item.source}|${c.item.id}`, c.r]))
-    const hydrateStart = Date.now()
-    let detailed
-    let hydratePartial = false
-    if (deadline - Date.now() >= SEARCH_DETAIL_MIN_MS) {
-      const h = await hydrate(picked, {
-        limit: MAX_SEARCH_CANDIDATES,
-        concurrency: 5,
-        deadline,
-      })
-      detailed = h.items
-      hydratePartial = h.partial
-    } else {
-      // 预算不足以补详情：直接用已打分的列表结果，保证总耗时 < 3s
-      detailed = picked.map((item) => ({ ...item, detail: 'fallback', detailError: 'budget' }))
-      hydratePartial = true
-    }
-    const hydrateMs = Date.now() - hydrateStart
-    const scoredResults = detailed
-      .map((item, idx) => {
-        const base = precomputed.get(`${item.source}|${item.id}`)
-        // 列表/降级条目的正文没变，直接复用前面的打分，避免重复 parse/score
-        if (base && item.detail !== 'ok') return { ...base, sourceDetail: item.detail || 'list' }
-        return makeResult(input.profile, item, idx)
-      })
-      .sort((a, b) => b.score - a.score)
-    // 保留少量多来源名额，避免结果被单一站点刷屏
-    const results = []
-    const chosen = new Set()
-    const bySource = new Map()
-    for (const r of scoredResults) {
-      if (!bySource.has(r.source)) bySource.set(r.source, [])
-      bySource.get(r.source).push(r)
-    }
-    const dominant = [...bySource.entries()].sort((a, b) => b[1].length - a[1].length)[0]?.[0]
-    for (const [src, list] of bySource) {
-      if (src === dominant) continue
-      const quota = src === 'linkedin' ? 2 : 1
-      for (const r of list.slice(0, quota)) {
-        if (results.length >= input.limit) break
-        results.push(r)
-        chosen.add(r.id)
-      }
-    }
-    for (const r of scoredResults) {
-      if (results.length >= input.limit) break
-      if (chosen.has(r.id)) continue
-      results.push(r)
-      chosen.add(r.id)
-    }
-    results.sort((a, b) => b.score - a.score)
-
-    recordSearchStats(results)
-    const partial = collectPartial || hydratePartial
+    recordSearchStats(ranked.results)
     const totalMs = Date.now() - started
-    const meta = {
-      query: input.query,
-      city: input.city,
-      elapsedMs: totalMs,
-      candidates: candidates.length,
-      detailed: detailed.length,
-      returned: results.length,
-      sources: diagnostics,
-      partial,
-      sourcePartial: collectPartial,
-      detailPartial: hydratePartial,
-      budgetMs: SEARCH_BUDGET_MS,
-      networkBudgetMs: SEARCH_BUDGET_MS - SEARCH_RESERVE_MS,
-      timings: { collectMs, hydrateMs, scoreMs: Math.max(0, totalMs - collectMs - hydrateMs), totalMs },
-      ai: llm.configured(),
-    }
-    if (cacheOn && !(partial && results.length === 0)) searchCache.set(input, { results, meta })
-    return sendJson(res, 200, { ok: true, results, meta })
+    const meta = searchMeta({
+      input,
+      ranked,
+      detailed: 0,
+      diagnostics,
+      collectMs,
+      hydrateMs: 0,
+      scoreMs,
+      totalMs,
+      collectPartial,
+      hydratePartial: false,
+      detailMode: 'background',
+      detailPending: ranked.picked.length > 0,
+    })
+    const partial = collectPartial
+    if (cacheOn && !(partial && ranked.results.length === 0)) searchCache.set(input, { results: ranked.results, meta })
+    sendJson(res, 200, { ok: true, results: ranked.results, meta })
+    // 详情正文不阻塞首屏：后台补完再重排并回填同一个 searchCache。
+    if (ranked.picked.length) enrichSearchInBackground(input, items, ranked.picked, diagnostics, started, collectMs, collectPartial)
+    return
   }
 
   if (req.method === 'POST' && pathname === '/api/parse-profile') {
@@ -942,6 +1008,12 @@ await initAuth()
 server.listen(PORT, () => {
   const cfg = llm.gatewayConfig()
   console.log(`[jd] 对位 v${VERSION} on :${PORT} · AI ${cfg.configured ? 'on' : 'off(规则模式)'}`)
+  // 启动后台预热公共 feed；不阻塞 health，失败也不影响搜索。
+  if (process.env.JD_PREWARM !== '0') {
+    warmFeeds()
+      .then((r) => console.log(`[jd] 预热完成：${r.feeds} 个公共 feed`))
+      .catch((e) => console.warn('[jd] 预热失败：', e?.message || e))
+  }
 })
 
 function shutdown(sig) {

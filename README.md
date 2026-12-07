@@ -101,7 +101,7 @@ node --test test/*.test.js   # 62 个测试
 | GET | `/api/admin/exit` | **管理令牌**：当前出口 IP / 归属地 / online·offline（2s 硬超时，未配置毫秒级返回） |
 | GET | `/api/stats` | 匿名计数（筛选/搜索/简历/导入/AI/tokens） |
 | POST | `/api/resume` | 上传简历（base64），返回正文 + 解析出的画像 |
-| POST | `/api/search` | 按关键词/城市/来源搜岗位并匹配（`GET /api/search?q=…&city=…&sources=liepin,v2ex` 也可，便于冒烟）；6 源并发、单源 2.5s、总预算 3s，超时返回 `partial:true`，同条件结果缓存 5 分钟 |
+| POST | `/api/search` | 按关键词/城市/来源搜岗位并匹配（`GET /api/search?q=…&city=…&sources=liepin,v2ex` 也可，便于冒烟）；全源并发、单源硬上限 800ms、总预算 3s；冷查先回列表摘要、详情后台补齐，超时返回 `partial:true`，同条件结果缓存 5 分钟 |
 | POST | `/api/import-jd` | 从公开 JD 链接导入正文 |
 | POST | `/api/parse-profile` | 解析画像，返回识别到的技能 |
 | POST | `/api/parse-jd` | 解析单条 JD，不调模型 |
@@ -265,4 +265,4 @@ deploy/                compose 服务片段、Caddy 路由、应用栏图标
 
 ## 版本
 
-`0.2.5` · 2026-11-19 · 搜索提速：6 源 allSettled 并发、单源 2.5s / 总预算 3s、5 分钟结果缓存。见 `STATUS.md`。
+`0.2.6` · 2026-12-07 · 冷启动提速：单源 800ms 硬上限、慢源后台预热/旧缓存兜底、详情后台补齐（冷查 p95 933ms）。见 `STATUS.md`。
